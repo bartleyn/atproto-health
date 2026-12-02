@@ -146,6 +146,14 @@ const THIRD_PARTY_PREFIXES = [
   "social.pinksky.*",                 // Pinksky
   "so.sprk.*",                        // Spark short video
   "org.hypercerts.*",                 // Hypercerts
+  "org.atgrp.*",                      // atgrp groups/membership/moderation
+  "quest.cozysky.*",                  // Cozysky
+  "net.olamaelcu.*",                  // olamaelcu (high-churn, few DIDs)
+  "online.witchzfy.*",                // witchzfy
+  "fit.jogga.*",                      // Jogga fitness
+  "party.whey.*",                     // whey.party
+  "ca.astronomi.*",                   // astronomi
+  "app.booksky.*",                    // Booksky
 ];
 
 // app.bsky collections subscribed without a bitmask bit

@@ -1,0 +1,13 @@
+node_modules
+node_modules.nosync
+.next
+.git
+.env*
+*.db
+*.db-shm
+*.db-wal
+cache
+logs
+analysis-output
+hardcopy.0
+*.csv

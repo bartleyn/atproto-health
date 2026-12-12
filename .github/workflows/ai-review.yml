@@ -1,0 +1,25 @@
+# Opt-in multi-agent review (https://github.com/bartleyn/review-agents).
+# Add the `ai-review` label to a PR to run it; it reruns on each push while the label stays.
+name: ai-review
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: contains(github.event.pull_request.labels.*.name, 'ai-review')
+    uses: bartleyn/review-agents/.github/workflows/review.yml@main
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      model: ${{ vars.REVIEW_MODEL || 'claude-opus-5-5' }}
+      verifier_model: ${{ vars.REVIEW_MODEL_VERIFIER || '' }}
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}

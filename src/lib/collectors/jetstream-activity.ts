@@ -1,6 +1,6 @@
 /**
  * Long-running Jetstream collector that tracks:
- *   1. Daily account activity (did_activity_daily) — one row per (did, date), bitmask of collections used
+ *   1. Daily account activity (did_activity_daily) — one row per (did, date), bitmask of collections used + post_count
  *   2. Delete events (delete_events_daily) — daily counts by event type (incl. identity events)
  *   2b. Per-DID post deletes (post_deletes_daily) — app.bsky.feed.post deletes per (did, date)
  *   2c. Post delete events (post_delete_events) — one row per post delete with the post's
@@ -217,6 +217,8 @@ let totalEdgesFlushed = 0;
 
 // Activity buffer: "did|date" → bitmask of activity_types seen
 const activityBuffer = new Map<string, number>();
+// Post count buffer: "did|date" → posts created
+const postCountBuffer = new Map<string, number>();
 
 // Delete buffer: "date|event_type" → count
 const deleteBuffer = new Map<string, number>();
@@ -486,6 +488,7 @@ function recordProfile(did: string, record: Record<string, unknown> | undefined,
 function snapshotBuffers() {
   const snapshot = {
     activityRows:    [...activityBuffer.entries()],
+    postCountRows:   [...postCountBuffer.entries()],
     deleteRows:      [...deleteBuffer.entries()],
     postDeleteRows:  [...postDeleteBuffer.entries()],
     postDeleteEvents: postDeleteEventBuffer.splice(0),
@@ -503,6 +506,7 @@ function snapshotBuffers() {
     cursorToSave:    lastCursor,
   };
   activityBuffer.clear();
+  postCountBuffer.clear();
   deleteBuffer.clear();
   postDeleteBuffer.clear();
   starterpackBuffer.clear();
@@ -528,6 +532,7 @@ function addInto(buf: Map<string, number>, rows: [string, number][]) {
 }
 function restoreSnapshot(s: Snapshot) {
   for (const [k, bits] of s.activityRows) activityBuffer.set(k, (activityBuffer.get(k) ?? 0) | bits);
+  addInto(postCountBuffer, s.postCountRows);
   addInto(deleteBuffer, s.deleteRows);
   addInto(postDeleteBuffer, s.postDeleteRows);
   addInto(starterpackBuffer, s.starterpackRows);
@@ -600,7 +605,7 @@ async function flush() {
   // masked today because a post delete also writes deleteBuffer and lang stats accompany
   // posts in activityBuffer, but that is a coincidence of the current call sites, not a rule.
   const nothingBuffered =
-    activityBuffer.size === 0 && deleteBuffer.size === 0 && postDeleteBuffer.size === 0 &&
+    activityBuffer.size === 0 && postCountBuffer.size === 0 && deleteBuffer.size === 0 && postDeleteBuffer.size === 0 &&
     starterpackBuffer.size === 0 && langBuffer.size === 0 && langStatsBuffer.size === 0 &&
     collectionBuffer.size === 0 && feedGenBuffer.size === 0 && feedGenDeleteBuffer.size === 0 &&
     feedLikeBuffer.size === 0 && profileBuffer.length === 0 &&
@@ -653,18 +658,20 @@ async function flush() {
 }
 
 async function writeSnapshot(tx: Tx, snapshot: Snapshot) {
-  const { activityRows, deleteRows, postDeleteRows, postDeleteEvents, starterpackRows, langRows, langStatsRows, collectionRows, profileRows, feedGenRows, feedGenDeletes, feedLikeRows, feedLikeEdges, feedUnlikes, cursorToSave } = snapshot;
+  const { activityRows, postCountRows, deleteRows, postDeleteRows, postDeleteEvents, starterpackRows, langRows, langStatsRows, collectionRows, profileRows, feedGenRows, feedGenDeletes, feedLikeRows, feedLikeEdges, feedUnlikes, cursorToSave } = snapshot;
 
-  // did_activity_daily — chunked upsert with bitwise OR merge.
+  // did_activity_daily — chunked upsert: bitmask OR-merged, post_count added.
+  const postCounts = new Map(postCountRows);
   for (let i = 0; i < activityRows.length; i += ACTIVITY_CHUNK_SIZE) {
     const chunk = activityRows.slice(i, i + ACTIVITY_CHUNK_SIZE).map(([entry, bits]) => {
       const pipe = entry.indexOf("|");
-      return { did: entry.slice(0, pipe), date: entry.slice(pipe + 1), activity_types: bits };
+      return { did: entry.slice(0, pipe), date: entry.slice(pipe + 1), activity_types: bits, post_count: postCounts.get(entry) ?? 0 };
     });
     await tx`
-      INSERT INTO activity.did_activity_daily ${tx(chunk, "did", "date", "activity_types")}
+      INSERT INTO activity.did_activity_daily ${tx(chunk, "did", "date", "activity_types", "post_count")}
       ON CONFLICT (did, date) DO UPDATE SET
-        activity_types = did_activity_daily.activity_types | EXCLUDED.activity_types
+        activity_types = did_activity_daily.activity_types | EXCLUDED.activity_types,
+        post_count = COALESCE(did_activity_daily.post_count, 0) + EXCLUDED.post_count
     `;
     if (i + ACTIVITY_CHUNK_SIZE < activityRows.length) {
       await new Promise<void>(resolve => setImmediate(resolve));
@@ -952,6 +959,7 @@ function connect() {
 
           // Reply / quote sub-type bits + post scoring buffer
           if (collection === "app.bsky.feed.post") {
+            postCountBuffer.set(key, (postCountBuffer.get(key) ?? 0) + 1);
             const record = evt.commit.record;
             if (record?.reply) {
               activityBuffer.set(key, (activityBuffer.get(key) ?? 0) | BIT_REPLIED);

@@ -35,6 +35,7 @@ export type BufferedPost = {
   reply_to: string | null;
   quote_of: string | null;
   created_at_us: number;
+  edited?: boolean;  // a post update; absent on DLQ rows queued before edits were captured
 };
 
 export type ScoredPost = BufferedPost & {
@@ -61,6 +62,7 @@ export type StoredPost = {
   label: number;
   scores: Record<string, number>;
   details: Record<string, string[]>;
+  edited: boolean;
 };
 
 // Config
@@ -174,6 +176,7 @@ export function toStoredPost(p: ScoredPost): StoredPost {
     label:         p.label,
     scores:        p.scores,
     details:       p.details,
+    edited:        p.edited ?? false,
   };
 }
 

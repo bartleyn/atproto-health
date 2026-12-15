@@ -5,6 +5,8 @@
  *   2b. Per-DID post deletes (post_deletes_daily) — app.bsky.feed.post deletes per (did, date)
  *   2c. Post delete events (post_delete_events) — one row per post delete with the post's
  *       TID creation time, for age-at-deletion. Disable with CAPTURE_POST_DELETE_EVENTS=0.
+ *   2d. Post edit events (post_edit_events) — one row per post update; the edited text goes
+ *       to the scorer with edited=true. Disable with CAPTURE_POST_EDIT_EVENTS=0.
  *   3. Starter pack joins (starterpack_joins_daily)
  *   4. Per-DID language usage (did_langs)
  *   5. Non-bsky collection activity (collection_activity) — event counts per (collection, DID)
@@ -232,6 +234,11 @@ const postDeleteBuffer = new Map<string, number>();
 const CAPTURE_POST_DELETE_EVENTS = process.env.CAPTURE_POST_DELETE_EVENTS !== "0";
 type PostDeleteEvent = { did: string; rkey: string; post_created_at: Date | null; deleted_at: Date };
 const postDeleteEventBuffer: PostDeleteEvent[] = [];
+
+// Per-event post edits for post_edit_events; append-only. On by default (~20K rows/day).
+const CAPTURE_POST_EDIT_EVENTS = process.env.CAPTURE_POST_EDIT_EVENTS !== "0";
+type PostEditEvent = { did: string; rkey: string; cid: string; post_created_at: Date | null; edited_at: Date };
+const postEditEventBuffer: PostEditEvent[] = [];
 
 // Starter pack join buffer: "starterpack_uri|date" → count
 const starterpackBuffer = new Map<string, number>();
@@ -492,6 +499,7 @@ function snapshotBuffers() {
     deleteRows:      [...deleteBuffer.entries()],
     postDeleteRows:  [...postDeleteBuffer.entries()],
     postDeleteEvents: postDeleteEventBuffer.splice(0),
+    postEditEvents:   postEditEventBuffer.splice(0),
     starterpackRows: [...starterpackBuffer.entries()],
     langRows:        [...langBuffer.entries()],
     langStatsRows:   [...langStatsBuffer.entries()],
@@ -554,6 +562,9 @@ function restoreSnapshot(s: Snapshot) {
   const newerPostDeletes = postDeleteEventBuffer.splice(0, postDeleteEventBuffer.length);
   for (const r of s.postDeleteEvents) postDeleteEventBuffer.push(r);
   for (const r of newerPostDeletes) postDeleteEventBuffer.push(r);
+  const newerPostEdits = postEditEventBuffer.splice(0, postEditEventBuffer.length);
+  for (const r of s.postEditEvents) postEditEventBuffer.push(r);
+  for (const r of newerPostEdits) postEditEventBuffer.push(r);
   for (const [uri, meta] of s.feedGenRows) if (!feedGenBuffer.has(uri)) feedGenBuffer.set(uri, meta);
   for (const uri of s.feedGenDeletes) feedGenDeleteBuffer.add(uri);
   // A later like or unlike of the same edge supersedes the snapshot's.
@@ -609,7 +620,7 @@ async function flush() {
     starterpackBuffer.size === 0 && langBuffer.size === 0 && langStatsBuffer.size === 0 &&
     collectionBuffer.size === 0 && feedGenBuffer.size === 0 && feedGenDeleteBuffer.size === 0 &&
     feedLikeBuffer.size === 0 && profileBuffer.length === 0 &&
-    edgeRowBuffer.length === 0 && postDeleteEventBuffer.length === 0;
+    edgeRowBuffer.length === 0 && postDeleteEventBuffer.length === 0 && postEditEventBuffer.length === 0;
   if (nothingBuffered) return;
 
   // Async collection row-count check before snapshotting buffers.
@@ -658,7 +669,7 @@ async function flush() {
 }
 
 async function writeSnapshot(tx: Tx, snapshot: Snapshot) {
-  const { activityRows, postCountRows, deleteRows, postDeleteRows, postDeleteEvents, starterpackRows, langRows, langStatsRows, collectionRows, profileRows, feedGenRows, feedGenDeletes, feedLikeRows, feedLikeEdges, feedUnlikes, cursorToSave } = snapshot;
+  const { activityRows, postCountRows, deleteRows, postDeleteRows, postDeleteEvents, postEditEvents, starterpackRows, langRows, langStatsRows, collectionRows, profileRows, feedGenRows, feedGenDeletes, feedLikeRows, feedLikeEdges, feedUnlikes, cursorToSave } = snapshot;
 
   // did_activity_daily — chunked upsert: bitmask OR-merged, post_count added.
   const postCounts = new Map(postCountRows);
@@ -719,6 +730,17 @@ async function writeSnapshot(tx: Tx, snapshot: Snapshot) {
       INSERT INTO activity.post_delete_events ${tx(chunk, "did", "rkey", "post_created_at", "deleted_at")}
     `;
     if (i + ACTIVITY_CHUNK_SIZE < postDeleteEvents.length) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  }
+
+  // post_edit_events — append-only, 5 cols.
+  for (let i = 0; i < postEditEvents.length; i += ACTIVITY_CHUNK_SIZE) {
+    const chunk = postEditEvents.slice(i, i + ACTIVITY_CHUNK_SIZE);
+    await tx`
+      INSERT INTO activity.post_edit_events ${tx(chunk, "did", "rkey", "cid", "post_created_at", "edited_at")}
+    `;
+    if (i + ACTIVITY_CHUNK_SIZE < postEditEvents.length) {
       await new Promise<void>(resolve => setImmediate(resolve));
     }
   }
@@ -868,12 +890,35 @@ async function pruneOldRows() {
     sql`DELETE FROM activity.delete_events_daily WHERE date < ${cutoff}`,
     sql`DELETE FROM activity.post_deletes_daily WHERE date < ${cutoff}`,
     sql`DELETE FROM activity.post_delete_events WHERE deleted_at < ${cutoff}`,
+    sql`DELETE FROM activity.post_edit_events WHERE edited_at < ${cutoff}`,
     sql`DELETE FROM activity.lang_stats WHERE date < ${cutoff}`,
     sql`DELETE FROM activity.collection_activity WHERE date < ${cutoff}`,
   ]);
   if (a.count > 0 || d.count > 0) {
     console.log(`[activity] Pruned ${a.count.toLocaleString()} activity + ${d.count.toLocaleString()} delete rows older than ${cutoff}`);
   }
+}
+
+// A post record's text to the scorer; created_at is the event time, so for an edit it's the edit time.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function bufferPostForScoring(evt: any, edited: boolean) {
+  const record = evt.commit.record;
+  const text = typeof record?.text === "string" ? record.text.trim() : "";
+  if (text.length === 0) return;
+  const embedType = record?.embed?.$type;
+  bufferPost({
+    uri:           `at://${evt.did}/app.bsky.feed.post/${evt.commit.rkey}`,
+    did:           evt.did,
+    rkey:          evt.commit.rkey,
+    text,
+    langs:         Array.isArray(record?.langs) ? record.langs : [],
+    reply_to:      typeof record?.reply?.parent?.uri === "string" ? record.reply.parent.uri : null,
+    quote_of:      (embedType === "app.bsky.embed.record" || embedType === "app.bsky.embed.recordWithMedia")
+                     ? (record?.embed?.record?.uri ?? null)
+                     : null,
+    created_at_us: evt.time_us,
+    edited,
+  });
 }
 
 function recordDelete(key: string) {
@@ -968,21 +1013,7 @@ function connect() {
             if (embedType === "app.bsky.embed.record" || embedType === "app.bsky.embed.recordWithMedia") {
               activityBuffer.set(key, (activityBuffer.get(key) ?? 0) | BIT_QUOTED);
             }
-            const text = typeof record?.text === "string" ? record.text.trim() : "";
-            if (text.length > 0) {
-              bufferPost({
-                uri:           `at://${evt.did}/app.bsky.feed.post/${evt.commit.rkey}`,
-                did:           evt.did,
-                rkey:          evt.commit.rkey,
-                text,
-                langs:         Array.isArray(record?.langs) ? record.langs : [],
-                reply_to:      typeof record?.reply?.parent?.uri === "string" ? record.reply.parent.uri : null,
-                quote_of:      (embedType === "app.bsky.embed.record" || embedType === "app.bsky.embed.recordWithMedia")
-                                 ? (record?.embed?.record?.uri ?? null)
-                                 : null,
-                created_at_us: evt.time_us,
-              });
-            }
+            bufferPostForScoring(evt, false);
           }
 
           // Lang tracking: extract langs[] from post records
@@ -1032,6 +1063,16 @@ function connect() {
             }
           }
         } else if (evt.commit.operation === "update") {
+          // an edited post: the event here, the new text to the scorer
+          if (evt.commit.collection === "app.bsky.feed.post") {
+            if (CAPTURE_POST_EDIT_EVENTS && typeof evt.commit.cid === "string") {
+              postEditEventBuffer.push({
+                did: evt.did, rkey: evt.commit.rkey, cid: evt.commit.cid,
+                post_created_at: tidToDate(evt.commit.rkey), edited_at: new Date(evt.time_us / 1000),
+              });
+            }
+            bufferPostForScoring(evt, true);
+          }
           if (evt.commit.collection === "app.bsky.actor.profile") {
             recordProfile(evt.did, evt.commit.record, "update");
           }
